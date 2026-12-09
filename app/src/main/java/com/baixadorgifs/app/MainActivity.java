@@ -8,6 +8,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
@@ -27,10 +28,18 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import com.yausername.ffmpeg.FFmpeg;
+import com.yausername.youtubedl_android.YoutubeDL;
+import com.yausername.youtubedl_android.YoutubeDLRequest;
+import com.yausername.youtubedl_android.mapper.VideoInfo;
+
+import kotlin.Unit;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -41,6 +50,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -67,6 +77,12 @@ public class MainActivity extends Activity {
     private final ExecutorService pool = Executors.newFixedThreadPool(3);
     private final Handler ui = new Handler(Looper.getMainLooper());
 
+    // YouTube (yt-dlp): preparado em segundo plano quando o app abre
+    private final ExecutorService ytPool = Executors.newSingleThreadExecutor();
+    private final CountDownLatch ytReady = new CountDownLatch(1);
+    private volatile String ytState = "loading";
+    private final Map<String, Boolean> ytJobs = new ConcurrentHashMap<>();
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -88,6 +104,7 @@ public class MainActivity extends Activity {
 
         handleIntent(getIntent());
         web.loadUrl(BASE + "index.html");
+        ytPool.execute(this::initYoutube);
     }
 
     @Override
@@ -106,6 +123,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         pool.shutdownNow();
+        ytPool.shutdownNow();
         if (web != null) web.destroy();
         super.onDestroy();
     }
@@ -277,7 +295,7 @@ public class MainActivity extends Activity {
 
     private static String safeName(String name, String ext) {
         if (name == null || name.trim().isEmpty()) name = "twitter";
-        name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+        name = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
         if (!name.toLowerCase().endsWith("." + ext)) name = name + "." + ext;
         if (name.length() > 120) name = name.substring(name.length() - 120);
         return name;
@@ -289,19 +307,25 @@ public class MainActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED;
     }
 
-    /** Grava na galeria (Filmes ou Imagens / GIFs Twitter) e devolve o content:// do arquivo. */
-    private Uri saveToGallery(InputStream in, String name, String mime, boolean video) throws IOException {
+    private static String dirFor(String kind) {
+        if ("video".equals(kind)) return Environment.DIRECTORY_MOVIES;
+        if ("audio".equals(kind)) return Environment.DIRECTORY_MUSIC;
+        return Environment.DIRECTORY_PICTURES;
+    }
+
+    /** Grava na galeria (Filmes, Imagens ou Música / GIFs Twitter) e devolve o content:// do arquivo. */
+    private Uri saveToGallery(InputStream in, String name, String mime, String kind) throws IOException {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver cr = getContentResolver();
             ContentValues v = new ContentValues();
             v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
             v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-            v.put(MediaStore.MediaColumns.RELATIVE_PATH,
-                    (video ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_PICTURES) + "/" + FOLDER);
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, dirFor(kind) + "/" + FOLDER);
             v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-            Uri col = video
-                    ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    : MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            Uri col;
+            if ("video".equals(kind)) col = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            else if ("audio".equals(kind)) col = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            else col = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
             Uri item = cr.insert(col, v);
             if (item == null) throw new IOException("insert");
             try (OutputStream out = cr.openOutputStream(item)) {
@@ -316,8 +340,7 @@ public class MainActivity extends Activity {
             cr.update(item, done, null, null);
             return item;
         }
-        File dir = new File(Environment.getExternalStoragePublicDirectory(
-                video ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_PICTURES), FOLDER);
+        File dir = new File(Environment.getExternalStoragePublicDirectory(dirFor(kind)), FOLDER);
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdirs");
         File f = new File(dir, name);
         int i = 1;
@@ -376,7 +399,7 @@ public class MainActivity extends Activity {
                     c = open(url);
                     if (c.getResponseCode() != 200) throw new IOException("http " + c.getResponseCode());
                     try (InputStream in = c.getInputStream()) {
-                        Uri u = saveToGallery(in, safeName(name, "mp4"), "video/mp4", true);
+                        Uri u = saveToGallery(in, safeName(name, "mp4"), "video/mp4", "video");
                         done(cb, true, u == null ? "" : u.toString());
                     }
                 } catch (Exception e) {
@@ -393,7 +416,7 @@ public class MainActivity extends Activity {
             pool.execute(() -> {
                 try {
                     byte[] data = Base64.decode(b64, Base64.DEFAULT);
-                    Uri u = saveToGallery(new ByteArrayInputStream(data), safeName(name, "gif"), "image/gif", false);
+                    Uri u = saveToGallery(new ByteArrayInputStream(data), safeName(name, "gif"), "image/gif", "image");
                     done(cb, true, u == null ? "" : u.toString());
                 } catch (Exception e) {
                     done(cb, false, "Não consegui salvar o GIF.");
@@ -417,6 +440,103 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String ytStatus() {
+            return ytState;
+        }
+
+        @JavascriptInterface
+        public void ytInfo(final String url, final String cb) {
+            if (!isYoutube(url)) { done(cb, false, "Esse não é um link do YouTube."); return; }
+            pool.execute(() -> {
+                try {
+                    awaitYoutube();
+                    YoutubeDLRequest req = new YoutubeDLRequest(url.trim());
+                    req.addOption("--no-playlist");
+                    VideoInfo info = YoutubeDL.getInstance().getInfo(req);
+                    JSONObject o = new JSONObject();
+                    o.put("id", info.getId());
+                    o.put("title", info.getTitle());
+                    o.put("uploader", info.getUploader());
+                    o.put("duration", info.getDuration());
+                    o.put("thumb", info.getThumbnail());
+                    done(cb, true, o.toString());
+                } catch (Exception e) {
+                    done(cb, false, ytError(e));
+                }
+            });
+        }
+
+        /** mode: "video" (MP4 até 1080p) ou "audio" (só o som, M4A). */
+        @JavascriptInterface
+        public void ytDownload(final String url, final String mode, final String job, final String cb) {
+            if (!isYoutube(url)) { done(cb, false, "Esse não é um link do YouTube."); return; }
+            if (job == null || !job.matches("[A-Za-z0-9_-]{1,40}")) { done(cb, false, "Pedido inválido."); return; }
+            if (needsLegacyPermission()) { askPermission(cb); return; }
+            final boolean audio = "audio".equals(mode);
+            pool.execute(() -> {
+                File dir = new File(getCacheDir(), "youtube/" + job);
+                try {
+                    awaitYoutube();
+                    deleteTree(dir);
+                    if (!dir.mkdirs()) throw new IOException("mkdirs");
+                    YoutubeDLRequest req = new YoutubeDLRequest(url.trim());
+                    req.addOption("--no-playlist");
+                    req.addOption("--no-mtime");
+                    req.addOption("--newline");
+                    req.addOption("-o", dir.getAbsolutePath() + "/%(title).80B.%(ext)s");
+                    if (audio) {
+                        req.addOption("-f", "ba[ext=m4a]/ba");
+                    } else {
+                        // H.264 + AAC em MP4 toca em qualquer celular e no WhatsApp
+                        req.addOption("-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b");
+                        req.addOption("--merge-output-format", "mp4");
+                    }
+                    ytJobs.put(job, true);
+                    final int[] last = {-1};
+                    YoutubeDL.getInstance().execute(req, job, (progress, eta, line) -> {
+                        int p = Math.max(0, Math.min(100, Math.round(progress)));
+                        if (p != last[0]) { last[0] = p; ytProgress(job, p, eta); }
+                        return Unit.INSTANCE;
+                    });
+                    File out = null;
+                    File[] files = dir.listFiles();
+                    if (files != null) for (File f : files) {
+                        String n = f.getName();
+                        if (n.endsWith(".part") || n.endsWith(".ytdl") || n.endsWith(".temp")) continue;
+                        if (out == null || f.length() > out.length()) out = f;
+                    }
+                    if (out == null || out.length() == 0) throw new IOException("Nenhum arquivo foi gerado.");
+                    String name = out.getName();
+                    String ext = name.contains(".") ? name.substring(name.lastIndexOf('.') + 1).toLowerCase() : (audio ? "m4a" : "mp4");
+                    String mime = mimeFor(ext, audio);
+                    Uri u;
+                    try (InputStream in = new FileInputStream(out)) {
+                        u = saveToGallery(in, safeName(name, ext), mime, audio ? "audio" : "video");
+                    }
+                    JSONObject o = new JSONObject();
+                    o.put("uri", u == null ? "" : u.toString());
+                    o.put("mime", mime);
+                    o.put("name", name);
+                    o.put("size", out.length());
+                    done(cb, true, o.toString());
+                } catch (Exception e) {
+                    done(cb, false, ytJobs.containsKey(job + ":cancel") ? "Download cancelado." : ytError(e));
+                } finally {
+                    ytJobs.remove(job);
+                    ytJobs.remove(job + ":cancel");
+                    deleteTree(dir);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void ytCancel(final String job) {
+            if (job == null || !ytJobs.containsKey(job)) return;
+            ytJobs.put(job + ":cancel", true);
+            try { YoutubeDL.getInstance().destroyProcessById(job); } catch (Exception ignored) { }
+        }
+
+        @JavascriptInterface
         public void openUrl(final String url) {
             ui.post(() -> {
                 try {
@@ -425,6 +545,86 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) { }
             });
         }
+    }
+
+    // ------------------------------------------------------------- YouTube
+
+    /** Extrai o Python/yt-dlp na primeira vez e atualiza o yt-dlp (no máximo 1x por dia). */
+    private void initYoutube() {
+        try {
+            YoutubeDL.getInstance().init(getApplicationContext());
+            FFmpeg.getInstance().init(getApplicationContext());
+        } catch (Exception e) {
+            ytState = "error";
+            ytReady.countDown();
+            return;
+        }
+        SharedPreferences prefs = getSharedPreferences("youtube", MODE_PRIVATE);
+        long now = System.currentTimeMillis();
+        if (now - prefs.getLong("lastUpdate", 0) > 24L * 60 * 60 * 1000) {
+            try {
+                YoutubeDL.getInstance().updateYoutubeDL(getApplicationContext(), YoutubeDL.UpdateChannel._STABLE);
+                prefs.edit().putLong("lastUpdate", now).apply();
+            } catch (Exception ignored) {
+                // sem internet ou GitHub fora: segue com a versão que já está no aparelho
+            }
+        }
+        ytState = "ready";
+        ytReady.countDown();
+    }
+
+    private void awaitYoutube() throws Exception {
+        if (!ytReady.await(5, TimeUnit.MINUTES)) throw new Exception("timeout ao preparar o YouTube");
+        if (!"ready".equals(ytState)) throw new Exception("init failed");
+    }
+
+    private static boolean isYoutube(String url) {
+        if (url == null) return false;
+        Uri u = Uri.parse(url.trim());
+        String h = u.getHost();
+        if (h == null || !("https".equals(u.getScheme()) || "http".equals(u.getScheme()))) return false;
+        h = h.toLowerCase();
+        return h.equals("youtu.be") || h.equals("youtube.com") || h.endsWith(".youtube.com");
+    }
+
+    private static String ytError(Exception e) {
+        if (e instanceof YoutubeDL.CanceledException) return "Download cancelado.";
+        String m = String.valueOf(e.getMessage());
+        if ("init failed".equals(m)) return "Não consegui preparar o YouTube neste aparelho.";
+        if (m.contains("Sign in to confirm") || m.contains("not a bot")) return "O YouTube pediu verificação anti-robô. Tente de novo mais tarde ou em outra rede (Wi-Fi/dados).";
+        if (m.contains("Private video")) return "Esse vídeo é privado.";
+        if (m.contains("confirm your age") || m.contains("age-restricted") || m.contains("inappropriate")) return "Esse vídeo tem restrição de idade e não pode ser baixado sem login.";
+        if (m.contains("members-only") || m.contains("Join this channel")) return "Esse vídeo é só para membros do canal.";
+        if (m.contains("Video unavailable") || m.contains("not available")) return "Vídeo indisponível.";
+        if (m.contains("Unable to download") || m.contains("timed out") || m.contains("Network") || m.contains("resolve")) return "Falha de conexão. Confira a internet e tente de novo.";
+        String[] lines = m.trim().split("\n");
+        String last = lines[lines.length - 1].replace("ERROR:", "").trim();
+        if (last.length() > 160) last = last.substring(0, 160) + "…";
+        return "Não consegui baixar esse vídeo. " + last;
+    }
+
+    private static String mimeFor(String ext, boolean audio) {
+        switch (ext) {
+            case "mp4": return "video/mp4";
+            case "webm": return audio ? "audio/webm" : "video/webm";
+            case "mkv": return "video/x-matroska";
+            case "m4a": return "audio/mp4";
+            case "mp3": return "audio/mpeg";
+            case "opus": case "ogg": return "audio/ogg";
+            default: return audio ? "audio/mp4" : "video/mp4";
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
+    private void ytProgress(String job, int pct, long eta) {
+        js("window.ytProgress && window.ytProgress(" + JSONObject.quote(job) + "," + pct + "," + eta + ")");
     }
 
     private void askPermission(String cb) {

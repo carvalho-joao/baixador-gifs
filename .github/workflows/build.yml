@@ -2,7 +2,7 @@ name: Compilar APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, youtube]
     paths: ['app/**', '*.gradle', 'gradle.properties', '.github/workflows/build.yml']
   workflow_dispatch:
 
@@ -45,20 +45,23 @@ jobs:
         run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Renomear APK
-        run: cp app/build/outputs/apk/release/app-release.apk BaixadorGifs.apk
+        run: cp app/build/outputs/apk/release/app-release.apk "BaixadorGifs${{ github.ref_name != 'main' && format('-{0}-teste', github.ref_name) || '' }}.apk" && ls -la *.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: BaixadorGifs-apk
-          path: BaixadorGifs.apk
+          name: BaixadorGifs-${{ github.ref_name }}-apk
+          path: BaixadorGifs*.apk
 
       - name: Publicar na página de downloads (Releases)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Baixador de GIFs 1.0.${{ github.run_number }}
+          tag_name: ${{ github.ref_name == 'main' && format('v1.0.{0}', github.run_number) || format('{0}-teste-{1}', github.ref_name, github.run_number) }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ github.ref_name == 'main' && format('Baixador de GIFs 1.0.{0}', github.run_number) || format('TESTE {0} ({1})', github.ref_name, github.run_number) }}
+          prerelease: ${{ github.ref_name != 'main' }}
+          make_latest: ${{ github.ref_name == 'main' && 'true' || 'false' }}
           body: |
-            Baixe o **BaixadorGifs.apk** abaixo e abra no celular Android.
+            Baixe o APK abaixo e abra no celular Android.
             Se aparecer um aviso, permita "instalar apps desconhecidos" para o navegador ou o app de arquivos.
-          files: BaixadorGifs.apk
-          make_latest: true
+            ${{ github.ref_name != 'main' && 'Versão de TESTE (branch não publicada na versão principal).' || '' }}
+          files: BaixadorGifs*.apk
