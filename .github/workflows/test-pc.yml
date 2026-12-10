@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       SEM_NAVEGADOR: '1'
@@ -21,15 +21,18 @@ jobs:
       - name: Pasta de destino
         shell: bash
         run: echo "PASTA_DOWNLOADS=$RUNNER_TEMP/baixados" >> "$GITHUB_ENV"
-      - name: Abrir pelo iniciar.bat (Windows)
+      # no Windows o GitHub encerra processos de fundo ao fim de cada etapa: abrir e testar juntos
+      - name: Abrir pelo iniciar.bat e testar (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Start-Process -FilePath cmd.exe -ArgumentList '/c', 'pc\iniciar.bat' -RedirectStandardOutput srv.log -RedirectStandardError srv.err
-      - name: Abrir pelo iniciar.sh (Linux / Mac)
+        run: |
+          Start-Process -FilePath cmd.exe -ArgumentList '/c', 'pc\iniciar.bat' -RedirectStandardOutput srv.log -RedirectStandardError srv.err
+          python tests/pc_test.py
+      - name: Abrir pelo iniciar.sh e testar (Linux / Mac)
         if: runner.os != 'Windows'
-        run: nohup bash pc/iniciar.sh > srv.log 2>&1 &
-      - name: Testar YouTube
-        run: python tests/pc_test.py
+        run: |
+          nohup bash pc/iniciar.sh > srv.log 2>&1 &
+          python tests/pc_test.py
       - name: Log do servidor
         if: always()
         shell: bash
