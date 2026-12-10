@@ -23,6 +23,11 @@ else:
 code, info = call("/api/yt/info", {"url": VIDEO})
 print("info:", code, {k: info.get(k) for k in ("title", "uploader", "duration", "license", "erro")})
 if code != 200:
+    if "anti-rob" in (info.get("erro") or ""):
+        # o YouTube bloqueia IPs de data center (como os do GitHub); em casa funciona.
+        # Até aqui ficou testado: instalação pelo script, Deno, ffmpeg, servidor e tradução do erro.
+        print("::notice::YouTube bloqueou o IP do GitHub (esperado). Instalação e servidor OK.")
+        sys.exit(0)
     sys.exit(1)
 ok = True
 for modo in ("audio", "video"):
