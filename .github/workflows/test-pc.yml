@@ -13,12 +13,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       SEM_NAVEGADOR: '1'
-      PASTA_DOWNLOADS: ${{ runner.temp }}/baixados
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Pasta de destino
+        shell: bash
+        run: echo "PASTA_DOWNLOADS=$RUNNER_TEMP/baixados" >> "$GITHUB_ENV"
       - name: Abrir pelo iniciar.bat (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
